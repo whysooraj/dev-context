@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>dev-context — Local-first context layer and MCP server for coding agents</title>
   <meta name="description" content="Sub-second pre-flight workspace dashboard, atomic session handoff engine, and zero-dependency stdio MCP server for Antigravity, Claude Code, Cursor, and Codex." />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <meta name="theme-color" content="#0C0C0E" media="(prefers-color-scheme: dark)" />
   <meta name="theme-color" content="#FAFAFB" media="(prefers-color-scheme: light)" />
   <script>
@@ -53,7 +53,7 @@
       --code-key: #7FB0F2;
       --code-str: #7EE0A3;
       --code-warn: #F6C15B;
-      --code-mat: linear-gradient(135deg, #1E2E4A 0%, #2B4570 36%, #1B2332 72%, #2F4F7F 100%);
+      --code-mat: #15161B;
       --backdrop: rgba(12, 12, 14, 0.76);
       --radius-sm: 6px;
       --radius-md: 10px;
@@ -92,7 +92,7 @@
       --code-key: #7FB0F2;
       --code-str: #7EE0A3;
       --code-warn: #F6C15B;
-      --code-mat: linear-gradient(135deg, #DCE7F8 0%, #B8D0F2 42%, #E5E9F0 76%, #C5D9F4 100%);
+      --code-mat: #ECEEF2;
       --backdrop: rgba(20, 22, 26, 0.45);
       color-scheme: light;
     }
@@ -578,19 +578,6 @@
       padding: 0.65rem 1rem;
       background: var(--code-bar);
       border-bottom: 1px solid var(--code-border);
-    }
-
-    .win-dots {
-      display: inline-flex;
-      gap: 5px;
-      align-items: center;
-    }
-
-    .win-dots span {
-      width: 7px;
-      height: 7px;
-      border-radius: 999px;
-      background: #3B3F4C;
     }
 
     .win-title {
@@ -1876,7 +1863,6 @@
             <span class="mat-corner-sq" aria-hidden="true"></span>
             <div class="editor-window">
               <div class="editor-chrome">
-                <div class="win-dots" aria-hidden="true"><span></span><span></span><span></span></div>
                 <span class="win-title" id="heroWinTitle">whysooraj@dev-context:~/my-api-service — dc resume</span>
                 <button type="button" class="win-copy" id="heroCopyBtn">Copy</button>
               </div>
@@ -2132,7 +2118,10 @@
               <div class="mcp-pane">
                 <div class="mcp-pane-bar">
                   <span>RESPONSE · stdout</span>
-                  <span id="mcpRespStatus" style="color:var(--ok);">200 OK · ready</span>
+                  <div style="display:inline-flex;align-items:center;gap:0.6rem;">
+                    <span id="mcpRespStatus" style="color:var(--ok);">200 OK · ready</span>
+                    <button type="button" class="win-copy" id="copyRespBtn">Copy JSON</button>
+                  </div>
                 </div>
                 <div class="skeleton-box" id="mcpSkeleton" aria-hidden="true">
                   <div class="skel-line" style="width:45%;"></div>
@@ -2983,6 +2972,7 @@ Implemented connection pooling and failover logic.
       const mcpRespStatus = document.getElementById('mcpRespStatus');
       const mcpSkeleton = document.getElementById('mcpSkeleton');
       const copyReqBtn = document.getElementById('copyReqBtn');
+      const copyRespBtn = document.getElementById('copyRespBtn');
 
       function getCleanArgs(tool) {
         const out = {};
@@ -3075,9 +3065,11 @@ Implemented connection pooling and failover logic.
               input.value = f.value;
             }
             input.id = `param-${f.key}`;
-            input.addEventListener('input', () => {
-              currentArgs[f.key] = input.value;
-              renderMcpPayloads(tool, false);
+            ['input', 'change'].forEach((evt) => {
+              input.addEventListener(evt, () => {
+                currentArgs[f.key] = input.value;
+                renderMcpPayloads(tool, false);
+              });
             });
             wrap.appendChild(lbl);
             wrap.appendChild(input);
@@ -3128,6 +3120,13 @@ Implemented connection pooling and failover logic.
         const tool = MCP_TOOLS.find((t) => t.name === selectedToolName);
         if (tool) copyText(buildRequestString(tool), copyReqBtn, 'Copy JSON');
       });
+
+      if (copyRespBtn) {
+        copyRespBtn.addEventListener('click', () => {
+          const tool = MCP_TOOLS.find((t) => t.name === selectedToolName);
+          if (tool) copyText(buildResponseString(tool), copyRespBtn, 'Copy JSON');
+        });
+      }
 
       selectMcpTool('get_resume_handoff');
 
@@ -3409,6 +3408,13 @@ Implemented connection pooling and failover logic.
           e.preventDefault();
           if (paletteBackdrop.classList.contains('open')) closePalette();
           else openPalette();
+        } else if (e.key === '/' && !paletteBackdrop.classList.contains('open')) {
+          const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
+          const isEditable = e.target && (e.target.isContentEditable || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT');
+          if (!isEditable) {
+            e.preventDefault();
+            openPalette();
+          }
         } else if (e.key === 'Escape' && paletteBackdrop.classList.contains('open')) closePalette();
       });
 
