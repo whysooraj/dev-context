@@ -5,9 +5,10 @@
 **dev-context** is a local-first workspace state engine and stdio MCP server for autonomous coding agents. The design embodies architectural precision, resembling high-end developer instrumentation and code editor interfaces.
 
 - **Atmosphere Spectrum**:
+  - **Creativity**: `9 / 10` (High Agency — bespoke concentric radar inline typography, zero template cliches, custom architectural layout).
+  - **Variance**: `8 / 10` (Offset Asymmetric — 5/7 hero split with live terminal inspector, staggered execution sequence diagrams, alternating structural rhythm).
+  - **Motion**: `7 / 10` (Fluid CSS & Spring Physics — animated handoff state pipeline, concurrent lock flow simulation, mechanical tab slides, zero geometry animations).
   - **Density**: `7 / 10` (Cockpit Dense — tight metadata tracks, tabular benchmark readouts, line-numbered code windows).
-  - **Variance**: `7 / 10` (Offset Asymmetric — 5/7 hero split with live terminal inspector, staggered execution sequence diagrams).
-  - **Motion**: `6 / 10` (Fluid CSS & Spring Dynamics — mechanical tab slides, active handoff flow pipelines, zero geometry animations).
 - **Core Philosophy**: Structure over ornament. Hairline `1px` structural borders and tonal substrate shifts replace heavy drop shadows.
 
 ## 2. Color Palette & Roles
