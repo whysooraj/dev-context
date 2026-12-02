@@ -172,6 +172,17 @@ def get_git_info(path, timeout=5):
             "dirty_lines": status_lines[:4],
             "path": path,
         }
+    except subprocess.TimeoutExpired:
+        return {
+            "branch": "HEAD",
+            "timestamp": 0,
+            "rel_time": "timed out",
+            "subject": "",
+            "dirty_count": 0,
+            "dirty_lines": [],
+            "path": path,
+            "timed_out": True,
+        }
     except Exception:
         return None
 
@@ -192,11 +203,12 @@ def scan_repositories(base_dir, max_depth=3, max_workers=None, per_repo_timeout=
         max_workers = min(32, max(4, cpu * 2))
 
     repo_data = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_path = {
-            executor.submit(get_git_info, path, per_repo_timeout): path
-            for path in repo_paths
-        }
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    future_to_path = {
+        executor.submit(get_git_info, path, per_repo_timeout): path
+        for path in repo_paths
+    }
+    try:
         try:
             for future in concurrent.futures.as_completed(future_to_path, timeout=total_timeout):
                 path = future_to_path[future]
@@ -209,8 +221,19 @@ def scan_repositories(base_dir, max_depth=3, max_workers=None, per_repo_timeout=
                 except Exception:
                     pass
         except concurrent.futures.TimeoutError:
-            for f in future_to_path:
-                f.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+            for future, path in future_to_path.items():
+                if path not in repo_data and future.done() and not future.cancelled():
+                    try:
+                        info = future.result(timeout=0)
+                        if info:
+                            rel_name = os.path.relpath(path, base_dir)
+                            info["name"] = rel_name
+                            repo_data[path] = (rel_name, info)
+                    except Exception:
+                        pass
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
     results = list(repo_data.values())
     results.sort(key=lambda x: x[1]["timestamp"], reverse=True)
@@ -304,11 +327,7 @@ def session_file_lock(lock_path, timeout=5.0, retry_delay=0.02):
             pass
 
     start_time = time.time()
-    try:
-        lock_fd = os.open(abs_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    except Exception:
-        yield
-        return
+    lock_fd = os.open(abs_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
 
     try:
         while True:
@@ -316,13 +335,13 @@ def session_file_lock(lock_path, timeout=5.0, retry_delay=0.02):
                 if fcntl is not None:
                     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 elif msvcrt is not None:
+                    # Lock 1 byte at offset 0; .lock files are 0-byte sentinel files
                     os.lseek(lock_fd, 0, os.SEEK_SET)
                     msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
                 break
             except (BlockingIOError, OSError, PermissionError):
                 if (time.time() - start_time) >= timeout:
-                    yield
-                    return
+                    raise TimeoutError(f"Timed out waiting for lock: {abs_lock_path}")
                 time.sleep(retry_delay)
 
         active_locks[abs_lock_path] = 1
@@ -346,6 +365,8 @@ def session_file_lock(lock_path, timeout=5.0, retry_delay=0.02):
             os.close(lock_fd)
         except Exception:
             pass
+        # Note: lock file is intentionally not unlinked on release; unlinking an
+        # active flock target creates an inode race for concurrent waiters.
 
 @contextmanager
 def roadmap_file_lock(roadmap_path, timeout=5.0, retry_delay=0.02):
@@ -370,6 +391,11 @@ def atomic_write_text(target_path, content):
                 os.fsync(f.fileno())
             except Exception:
                 pass
+        if os.path.exists(target_path):
+            try:
+                os.chmod(tmp_path, os.stat(target_path).st_mode & 0o7777)
+            except OSError:
+                pass
         os.replace(tmp_path, target_path)
     finally:
         if os.path.exists(tmp_path):
@@ -390,8 +416,7 @@ def find_roadmap_file(local_only=False, create_if_missing=False, cwd=None):
     if local_only:
         p = os.path.join(target_cwd, "ROADMAP.md")
         if create_if_missing and not os.path.exists(p):
-            with open(p, "w", encoding="utf-8") as f:
-                f.write("# Project Roadmap\n\n## Active Sprint\n\n## Ideas Backlog\n")
+            atomic_write_text(p, "# Project Roadmap\n\n## Active Sprint\n\n## Ideas Backlog\n")
         return p if os.path.isfile(p) else None
 
     candidates = [
@@ -404,8 +429,7 @@ def find_roadmap_file(local_only=False, create_if_missing=False, cwd=None):
     if not found and create_if_missing:
         os.makedirs(projects_base, exist_ok=True)
         default_path = os.path.join(projects_base, "ROADMAP.md")
-        with open(default_path, "w", encoding="utf-8") as f:
-            f.write("# Projects & Ideas Roadmap\n\n## Active Sprint\n\n## Ideas Backlog\n")
+        atomic_write_text(default_path, "# Projects & Ideas Roadmap\n\n## Active Sprint\n\n## Ideas Backlog\n")
         return default_path
     return found
 
@@ -667,13 +691,15 @@ def cmd_list(local=False, project=None, file_path=None):
 
     if project:
         proj_lower = project.strip().lower()
+        proj_esc = re.escape(proj_lower)
+        tag_re = re.compile(
+            rf"(?:(?:^|\s)(?:\({proj_esc}\)|\[{proj_esc}\]|#{proj_esc})(?=\s|$)|^\s*{proj_esc}:)",
+            re.IGNORECASE,
+        )
         tasks = [
             t for t in tasks
             if (t.get("project") and t["project"].lower() == proj_lower)
-            or f"({proj_lower})" in t["text"].lower()
-            or f"[{proj_lower}]" in t["text"].lower()
-            or t["text"].lower().startswith(f"{proj_lower}:")
-            or f"#{proj_lower}" in t["text"].lower()
+            or tag_re.search(t["text"])
         ]
         print(f"\n{BOLD}📋 Open Tasks ({os.path.basename(target_file)}) [project: {project}]:{RESET}")
         if not tasks:
@@ -798,24 +824,20 @@ def save_sessions(data, file_path=None):
     lock_path = f"{path}.lock"
 
     def _do_save(target_path):
-        parent_dir = os.path.dirname(target_path)
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-        temp_path = f"{target_path}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
-        with open(temp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_path, target_path)
+        atomic_write_text(target_path, json.dumps(data, indent=2))
         return True
 
     try:
         with session_file_lock(lock_path):
             return _do_save(path)
-    except Exception:
+    except Exception as e:
         if file_path is None:
             fallback_path = os.path.expanduser("~/.dev-context-sessions.json")
             if path != fallback_path:
+                print(
+                    f"Warning: failed to write sessions to {path} ({e}); falling back to {fallback_path}",
+                    file=sys.stderr,
+                )
                 try:
                     with session_file_lock(f"{fallback_path}.lock"):
                         return _do_save(fallback_path)
@@ -1144,7 +1166,8 @@ def update_session(
         if len(sessions["history"]) > 50:
             sessions["history"] = sessions["history"][-50:]
 
-        save_sessions(sessions, file_path=file_path)
+        if not save_sessions(sessions, file_path=file_path):
+            return None
         return session_entry
 
 
@@ -1850,7 +1873,7 @@ def _get_git_remote_url(repo_path, timeout=5):
             timeout=timeout
         ).decode("utf-8", "ignore").strip()
         return url or None
-    except Exception:
+    except (subprocess.TimeoutExpired, Exception):
         return None
 
 
@@ -1911,485 +1934,509 @@ def _load_mcp_module():
     return dev_context_mcp
 
 
-def handle_mcp_tool_call(req_id, tool_name, tool_args, session_file=None, roadmap_file=None, cwd=None):
-    """Dispatch and execute an MCP tool invocation."""
-    if not isinstance(tool_args, dict):
-        return _rpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
+    return _rpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
 
-    # 1. get_project_context
-    if tool_name == "get_project_context":
-        project_param = tool_args.get("project")
-        if project_param is not None and not isinstance(project_param, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
 
-        target_cwd = cwd or os.getcwd()
-        if project_param:
-            repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
-            if not repo_path:
-                sess = find_project_session(project_param, file_path=session_file)
-                if sess and sess.get("project_path") and os.path.isdir(sess["project_path"]):
-                    repo_path = sess["project_path"]
-            if not repo_path:
-                return _rpc_error(req_id, -32602, f"Project '{project_param}' not found")
-        else:
-            repo_path = find_repo_root(target_cwd) or os.path.abspath(target_cwd)
+def _mcp_tool_get_project_context(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    project_param = tool_args.get("project")
+    if project_param is not None and not isinstance(project_param, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
 
-        sess = get_last_session(repo_path, file_path=session_file)
-        git_info = get_git_info(repo_path) if is_git_repo(repo_path) else None
-
-        project_name = (sess.get("project_name") if sess else None) or os.path.basename(repo_path)
-        branch = git_info["branch"] if git_info else (sess.get("branch") if sess else "HEAD")
-        remote_url = _get_git_remote_url(repo_path)
-        purpose = _extract_project_purpose(repo_path, session=sess)
-        last_commit = {
-            "relative_time": git_info["rel_time"],
-            "subject": git_info["subject"],
-        } if git_info and git_info.get("subject") else None
-        dirty_count = git_info["dirty_count"] if git_info else 0
-
-        data = {
-            "name": project_name,
-            "branch": branch,
-            "path": os.path.abspath(repo_path),
-            "remote_url": remote_url,
-            "purpose": purpose,
-            "last_commit": last_commit,
-            "dirty_count": dirty_count,
-        }
-        return _rpc_result(req_id, data)
-
-    # 2. get_current_goal
-    elif tool_name == "get_current_goal":
-        project_param = tool_args.get("project")
-        if project_param is not None and not isinstance(project_param, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
-
-        target_cwd = cwd or os.getcwd()
-        if project_param:
+    target_cwd = cwd or os.getcwd()
+    if project_param:
+        repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
+        if not repo_path:
             sess = find_project_session(project_param, file_path=session_file)
-            repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
-            if not sess and repo_path:
-                sess = get_last_session(repo_path, file_path=session_file)
-            if not sess:
-                if repo_path:
-                    pname = os.path.basename(repo_path)
-                    sess = {}
-                else:
-                    return _rpc_error(req_id, -32602, f"Project '{project_param}' not found in recorded sessions")
-            else:
-                pname = sess.get("project_name") or (os.path.basename(repo_path) if repo_path else project_param)
-        else:
-            repo_root = find_repo_root(target_cwd) or target_cwd
-            sess = get_last_session(repo_root, file_path=session_file)
-            pname = (sess.get("project_name") if sess else None) or os.path.basename(repo_root)
-            if not sess:
+            if sess and sess.get("project_path") and os.path.isdir(sess["project_path"]):
+                repo_path = sess["project_path"]
+        if not repo_path:
+            return _rpc_error(req_id, -32602, f"Project '{project_param}' not found")
+    else:
+        repo_path = find_repo_root(target_cwd) or os.path.abspath(target_cwd)
+
+    sess = get_last_session(repo_path, file_path=session_file)
+    git_info = get_git_info(repo_path) if is_git_repo(repo_path) else None
+
+    project_name = (sess.get("project_name") if sess else None) or os.path.basename(repo_path)
+    branch = git_info["branch"] if git_info else (sess.get("branch") if sess else "HEAD")
+    remote_url = _get_git_remote_url(repo_path)
+    purpose = _extract_project_purpose(repo_path, session=sess)
+    last_commit = {
+        "relative_time": git_info["rel_time"],
+        "subject": git_info["subject"],
+    } if git_info and git_info.get("subject") else None
+    dirty_count = git_info["dirty_count"] if git_info else 0
+
+    data = {
+        "name": project_name,
+        "branch": branch,
+        "path": os.path.abspath(repo_path),
+        "remote_url": remote_url,
+        "purpose": purpose,
+        "last_commit": last_commit,
+        "dirty_count": dirty_count,
+    }
+    return _rpc_result(req_id, data)
+
+
+def _mcp_tool_get_current_goal(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    project_param = tool_args.get("project")
+    if project_param is not None and not isinstance(project_param, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
+
+    target_cwd = cwd or os.getcwd()
+    if project_param:
+        sess = find_project_session(project_param, file_path=session_file)
+        repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
+        if not sess and repo_path:
+            sess = get_last_session(repo_path, file_path=session_file)
+        if not sess:
+            if repo_path:
+                pname = os.path.basename(repo_path)
                 sess = {}
-
-        data = {
-            "project": pname,
-            "objective": sess.get("objective") or sess.get("goal") or "",
-            "status": sess.get("status", "in_progress"),
-            "last_step": sess.get("last_step", ""),
-            "next_action": sess.get("next_action", ""),
-            "blockers": sess.get("blockers") or [],
-        }
-        return _rpc_result(req_id, data)
-
-    # 3. update_session
-    elif tool_name == "update_session":
-        project_param = tool_args.get("project")
-        if project_param is not None and not isinstance(project_param, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
-
-        objective = tool_args.get("objective")
-        if objective is not None and not isinstance(objective, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'objective' must be a string")
-
-        status = tool_args.get("status")
-        if status is not None:
-            if not isinstance(status, str) or status.strip().lower() not in ("in_progress", "blocked", "completed"):
-                return _rpc_error(req_id, -32602, f"Invalid status: '{status}'. Allowed: in_progress, blocked, completed")
-            status = status.strip().lower()
-
-        last_step = tool_args.get("last_step")
-        if last_step is not None and not isinstance(last_step, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'last_step' must be a string")
-
-        next_action = tool_args.get("next_action")
-        if next_action is not None and not isinstance(next_action, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'next_action' must be a string")
-
-        blocker = tool_args.get("blocker")
-        if blocker is not None and not isinstance(blocker, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'blocker' must be a string")
-
-        decision = tool_args.get("decision")
-        if decision is not None:
-            if not isinstance(decision, dict) or "decision" not in decision or not isinstance(decision["decision"], str):
-                return _rpc_error(req_id, -32602, "Invalid decision: expected object with 'decision' string property")
-
-        file_changed = tool_args.get("file_changed")
-        if file_changed is not None:
-            if not isinstance(file_changed, dict) or "path" not in file_changed or not isinstance(file_changed["path"], str):
-                return _rpc_error(req_id, -32602, "Invalid file_changed: expected object with 'path' string property")
-
-        target_cwd = cwd or os.getcwd()
-        if project_param:
-            repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
-            if not repo_path:
-                sess = find_project_session(project_param, file_path=session_file)
-                if sess and sess.get("project_path"):
-                    repo_path = sess["project_path"]
-            if not repo_path:
-                exp = os.path.abspath(os.path.expanduser(project_param))
-                if os.path.isdir(exp):
-                    repo_path = exp
-            if not repo_path:
-                return _rpc_error(req_id, -32602, f"Project '{project_param}' not found")
+            else:
+                return _rpc_error(req_id, -32602, f"Project '{project_param}' not found in recorded sessions")
         else:
-            repo_path = find_repo_root(target_cwd) or os.path.abspath(target_cwd)
+            pname = sess.get("project_name") or (os.path.basename(repo_path) if repo_path else project_param)
+    else:
+        repo_root = find_repo_root(target_cwd) or target_cwd
+        sess = get_last_session(repo_root, file_path=session_file)
+        pname = (sess.get("project_name") if sess else None) or os.path.basename(repo_root)
+        if not sess:
+            sess = {}
 
-        blockers_arg = blocker if blocker else None
-        decisions_arg = [decision] if decision else None
-        files_dict = None
-        if file_changed:
-            files_dict = {
-                file_changed["path"]: {
-                    "why": file_changed.get("why", "")
-                }
+    data = {
+        "project": pname,
+        "objective": sess.get("objective") or sess.get("goal") or "",
+        "status": sess.get("status", "in_progress"),
+        "last_step": sess.get("last_step", ""),
+        "next_action": sess.get("next_action", ""),
+        "blockers": sess.get("blockers") or [],
+    }
+    return _rpc_result(req_id, data)
+
+
+def _mcp_tool_update_session(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    project_param = tool_args.get("project")
+    if project_param is not None and not isinstance(project_param, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
+
+    objective = tool_args.get("objective")
+    if objective is not None and not isinstance(objective, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'objective' must be a string")
+
+    status = tool_args.get("status")
+    if status is not None:
+        if not isinstance(status, str) or status.strip().lower() not in ("in_progress", "blocked", "completed"):
+            return _rpc_error(req_id, -32602, f"Invalid status: '{status}'. Allowed: in_progress, blocked, completed")
+        status = status.strip().lower()
+
+    last_step = tool_args.get("last_step")
+    if last_step is not None and not isinstance(last_step, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'last_step' must be a string")
+
+    next_action = tool_args.get("next_action")
+    if next_action is not None and not isinstance(next_action, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'next_action' must be a string")
+
+    blocker = tool_args.get("blocker")
+    if blocker is not None and not isinstance(blocker, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'blocker' must be a string")
+
+    decision = tool_args.get("decision")
+    if decision is not None:
+        if not isinstance(decision, dict) or "decision" not in decision or not isinstance(decision["decision"], str):
+            return _rpc_error(req_id, -32602, "Invalid decision: expected object with 'decision' string property")
+
+    file_changed = tool_args.get("file_changed")
+    if file_changed is not None:
+        if not isinstance(file_changed, dict) or "path" not in file_changed or not isinstance(file_changed["path"], str):
+            return _rpc_error(req_id, -32602, "Invalid file_changed: expected object with 'path' string property")
+
+    target_cwd = cwd or os.getcwd()
+    if project_param:
+        repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
+        if not repo_path:
+            sess = find_project_session(project_param, file_path=session_file)
+            if sess and sess.get("project_path"):
+                repo_path = sess["project_path"]
+        if not repo_path:
+            exp = os.path.abspath(os.path.expanduser(project_param))
+            if os.path.isdir(exp):
+                repo_path = exp
+        if not repo_path:
+            return _rpc_error(req_id, -32602, f"Project '{project_param}' not found")
+    else:
+        repo_path = find_repo_root(target_cwd) or os.path.abspath(target_cwd)
+
+    blockers_arg = blocker if blocker else None
+    decisions_arg = [decision] if decision else None
+    files_dict = None
+    if file_changed:
+        files_dict = {
+            file_changed["path"]: {
+                "why": file_changed.get("why", "")
             }
+        }
 
-        updated = update_session(
-            repo_path,
-            objective=objective,
-            status=status,
-            last_step=last_step,
-            next_action=next_action,
-            blockers=blockers_arg,
-            decisions=decisions_arg,
-            files_changed=files_dict,
-            file_path=session_file,
-        )
+    updated = update_session(
+        repo_path,
+        objective=objective,
+        status=status,
+        last_step=last_step,
+        next_action=next_action,
+        blockers=blockers_arg,
+        decisions=decisions_arg,
+        files_changed=files_dict,
+        file_path=session_file,
+    )
 
+    if updated is None:
+        return _rpc_result(req_id, {"success": False, "error": f"Failed to save session for {repo_path}"}, is_error=True)
+
+    resp_data = {
+        "success": True,
+        "message": f"Session updated successfully for {updated.get('project_name', os.path.basename(repo_path))}",
+        "session": {
+            "project": updated.get("project_name", os.path.basename(repo_path)),
+            "path": updated.get("project_path", repo_path),
+            "branch": updated.get("branch", "HEAD"),
+            "objective": updated.get("objective") or updated.get("goal") or "",
+            "status": updated.get("status", "in_progress"),
+            "last_step": updated.get("last_step", ""),
+            "next_action": updated.get("next_action", ""),
+            "blockers": updated.get("blockers", []),
+            "decisions": updated.get("decisions", []),
+            "files_changed": updated.get("files_changed", {}),
+        },
+    }
+    return _rpc_result(req_id, resp_data)
+
+
+def _mcp_tool_get_open_tasks(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    project_param = tool_args.get("project")
+    if project_param is not None and not isinstance(project_param, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
+    include_blocked = tool_args.get("include_blocked", True)
+    if not isinstance(include_blocked, bool):
+        return _rpc_error(req_id, -32602, "Invalid params: 'include_blocked' must be a boolean")
+
+    target_roadmap = roadmap_file or find_roadmap_file(cwd=cwd)
+    tasks, _ = get_open_tasks(target_roadmap) if target_roadmap else ([], [])
+    if not include_blocked:
+        tasks = [t for t in tasks if t["state"] != "blocked"]
+    if project_param:
+        proj_lower = str(project_param).strip().lower()
+        tasks = [
+            t for t in tasks
+            if (t.get("project") and t["project"].lower() == proj_lower)
+            or f"({proj_lower})" in t["text"].lower()
+            or f"[{proj_lower}]" in t["text"].lower()
+            or t["text"].lower().startswith(f"{proj_lower}:")
+            or f"#{proj_lower}" in t["text"].lower()
+        ]
+
+    formatted = [
+        {
+            "id": t["id"],
+            "task_num": t.get("task_num"),
+            "state": t["state"],
+            "state_label": t["state_label"],
+            "text": t["display_text"],
+            "project": t.get("project"),
+        }
+        for t in tasks
+    ]
+    return _rpc_result(req_id, formatted)
+
+
+def _mcp_tool_get_recent_changes(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    project_param = tool_args.get("project")
+    if project_param is not None and not isinstance(project_param, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
+    limit_commits = tool_args.get("limit_commits", 5)
+    if not isinstance(limit_commits, int) or isinstance(limit_commits, bool) or limit_commits < 1:
+        return _rpc_error(req_id, -32602, "Invalid params: 'limit_commits' must be a positive integer")
+
+    target_cwd = cwd or os.getcwd()
+    if project_param:
+        repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
+        if not repo_path:
+            sess = find_project_session(project_param, file_path=session_file)
+            if sess and sess.get("project_path"):
+                repo_path = sess["project_path"]
+        if not repo_path:
+            return _rpc_error(req_id, -32602, f"Project '{project_param}' not found")
+    else:
+        repo_path = find_repo_root(target_cwd) or os.path.abspath(target_cwd)
+
+    footprint_str, recent_files = calculate_footprint(repo_path)
+    modified_files = _get_modified_files(repo_path)
+    commits = _get_recent_commits(repo_path, limit=limit_commits)
+    pname = os.path.basename(repo_path)
+
+    data = {
+        "project": pname,
+        "path": os.path.abspath(repo_path),
+        "footprint": footprint_str,
+        "modified_files": modified_files,
+        "recent_commits": commits,
+    }
+    return _rpc_result(req_id, data)
+
+
+def _mcp_tool_mark_task_status(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    if "id" not in tool_args or not isinstance(tool_args["id"], str) or not tool_args["id"].strip():
+        return _rpc_error(req_id, -32602, "Missing or invalid parameter 'id'")
+    if "status" not in tool_args or not isinstance(tool_args["status"], str):
+        return _rpc_error(req_id, -32602, "Missing or invalid parameter 'status'")
+
+    status = tool_args["status"].strip().lower()
+    if status not in ("start", "done", "block", "rm"):
+        return _rpc_error(req_id, -32602, f"Invalid status: '{status}'. Allowed: start, done, block, rm")
+
+    reason = tool_args.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        return _rpc_error(req_id, -32602, "Invalid parameter 'reason': expected string")
+
+    task_id = tool_args["id"].strip()
+    target_roadmap = roadmap_file or find_roadmap_file(cwd=cwd)
+    if not target_roadmap:
+        return _rpc_result(req_id, "Error: Roadmap file not found.", is_error=True)
+
+    action_map = {
+        "start": ("in_progress", False),
+        "done": ("completed", False),
+        "block": ("blocked", False),
+        "rm": (None, True),
+    }
+    new_state, remove = action_map[status]
+    success = _change_task_state(task_id=task_id, new_state=new_state, remove=remove, file_path=target_roadmap, quiet=True)
+    if success:
+        if status == "block" and reason:
+            target_cwd = cwd or os.getcwd()
+            repo_root = find_repo_root(target_cwd) or target_cwd
+            try:
+                update_session(repo_root, blocker=f"[{task_id}] {reason}", file_path=session_file)
+            except Exception:
+                pass
         resp_data = {
             "success": True,
-            "message": f"Session updated successfully for {updated.get('project_name', os.path.basename(repo_path))}",
-            "session": {
-                "project": updated.get("project_name", os.path.basename(repo_path)),
-                "path": updated.get("project_path", repo_path),
-                "branch": updated.get("branch", "HEAD"),
-                "objective": updated.get("objective") or updated.get("goal") or "",
-                "status": updated.get("status", "in_progress"),
-                "last_step": updated.get("last_step", ""),
-                "next_action": updated.get("next_action", ""),
-                "blockers": updated.get("blockers", []),
-                "decisions": updated.get("decisions", []),
-                "files_changed": updated.get("files_changed", {}),
-            },
+            "id": task_id,
+            "status": status,
+            "message": f"Task [{task_id}] successfully marked as '{status}'.",
         }
         return _rpc_result(req_id, resp_data)
+    else:
+        return _rpc_result(req_id, f"Error: Task [{task_id}] not found or could not be modified.", is_error=True)
 
-    # 4. get_open_tasks
-    elif tool_name == "get_open_tasks":
-        project_param = tool_args.get("project")
-        if project_param is not None and not isinstance(project_param, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
-        include_blocked = tool_args.get("include_blocked", True)
-        if not isinstance(include_blocked, bool):
-            return _rpc_error(req_id, -32602, "Invalid params: 'include_blocked' must be a boolean")
 
-        target_roadmap = roadmap_file or find_roadmap_file(cwd=cwd)
-        tasks, _ = get_open_tasks(target_roadmap) if target_roadmap else ([], [])
-        if not include_blocked:
-            tasks = [t for t in tasks if t["state"] != "blocked"]
-        if project_param:
-            proj_lower = str(project_param).strip().lower()
-            tasks = [
-                t for t in tasks
-                if (t.get("project") and t["project"].lower() == proj_lower)
-                or f"({proj_lower})" in t["text"].lower()
-                or f"[{proj_lower}]" in t["text"].lower()
-                or t["text"].lower().startswith(f"{proj_lower}:")
-                or f"#{proj_lower}" in t["text"].lower()
-            ]
+def _mcp_tool_get_next_action(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    project_param = tool_args.get("project")
+    if project_param is not None and not isinstance(project_param, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
 
-        formatted = [
-            {
-                "id": t["id"],
-                "task_num": t.get("task_num"),
-                "state": t["state"],
-                "state_label": t["state_label"],
-                "text": t["display_text"],
-                "project": t.get("project"),
-            }
-            for t in tasks
-        ]
-        return _rpc_result(req_id, formatted)
-
-    # 5. get_recent_changes
-    elif tool_name == "get_recent_changes":
-        project_param = tool_args.get("project")
-        if project_param is not None and not isinstance(project_param, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
-        limit_commits = tool_args.get("limit_commits", 5)
-        if not isinstance(limit_commits, int) or isinstance(limit_commits, bool) or limit_commits < 1:
-            return _rpc_error(req_id, -32602, "Invalid params: 'limit_commits' must be a positive integer")
-
-        target_cwd = cwd or os.getcwd()
-        if project_param:
-            repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
-            if not repo_path:
-                sess = find_project_session(project_param, file_path=session_file)
-                if sess and sess.get("project_path"):
-                    repo_path = sess["project_path"]
-            if not repo_path:
-                return _rpc_error(req_id, -32602, f"Project '{project_param}' not found")
-        else:
-            repo_path = find_repo_root(target_cwd) or os.path.abspath(target_cwd)
-
-        footprint_str, recent_files = calculate_footprint(repo_path)
-        modified_files = _get_modified_files(repo_path)
-        commits = _get_recent_commits(repo_path, limit=limit_commits)
-        pname = os.path.basename(repo_path)
-
-        data = {
-            "project": pname,
-            "path": os.path.abspath(repo_path),
-            "footprint": footprint_str,
-            "modified_files": modified_files,
-            "recent_commits": commits,
-        }
-        return _rpc_result(req_id, data)
-
-    # 6. mark_task_status
-    elif tool_name == "mark_task_status":
-        if "id" not in tool_args or not isinstance(tool_args["id"], str) or not tool_args["id"].strip():
-            return _rpc_error(req_id, -32602, "Missing or invalid parameter 'id'")
-        if "status" not in tool_args or not isinstance(tool_args["status"], str):
-            return _rpc_error(req_id, -32602, "Missing or invalid parameter 'status'")
-
-        status = tool_args["status"].strip().lower()
-        if status not in ("start", "done", "block", "rm"):
-            return _rpc_error(req_id, -32602, f"Invalid status: '{status}'. Allowed: start, done, block, rm")
-
-        reason = tool_args.get("reason")
-        if reason is not None and not isinstance(reason, str):
-            return _rpc_error(req_id, -32602, "Invalid parameter 'reason': expected string")
-
-        task_id = tool_args["id"].strip()
-        target_roadmap = roadmap_file or find_roadmap_file(cwd=cwd)
-        if not target_roadmap:
-            return _rpc_result(req_id, "Error: Roadmap file not found.", is_error=True)
-
-        action_map = {
-            "start": ("in_progress", False),
-            "done": ("completed", False),
-            "block": ("blocked", False),
-            "rm": (None, True),
-        }
-        new_state, remove = action_map[status]
-        success = _change_task_state(task_id=task_id, new_state=new_state, remove=remove, file_path=target_roadmap, quiet=True)
-        if success:
-            if status == "block" and reason:
-                target_cwd = cwd or os.getcwd()
-                repo_root = find_repo_root(target_cwd) or target_cwd
-                try:
-                    update_session(repo_root, blocker=f"[{task_id}] {reason}", file_path=session_file)
-                except Exception:
-                    pass
-            resp_data = {
-                "success": True,
-                "id": task_id,
-                "status": status,
-                "message": f"Task [{task_id}] successfully marked as '{status}'.",
-            }
-            return _rpc_result(req_id, resp_data)
-        else:
-            return _rpc_result(req_id, f"Error: Task [{task_id}] not found or could not be modified.", is_error=True)
-
-    # 7. get_next_action
-    elif tool_name == "get_next_action":
-        project_param = tool_args.get("project")
-        if project_param is not None and not isinstance(project_param, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
-
-        target_cwd = cwd or os.getcwd()
-        sess = None
-        repo_path = None
-        if project_param:
-            sess = find_project_session(project_param, file_path=session_file)
-            repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
-            if not sess and repo_path:
-                sess = get_last_session(repo_path, file_path=session_file)
-            if not sess and not repo_path:
-                return _rpc_error(req_id, -32602, f"Project '{project_param}' not found")
-            pname = (sess.get("project_name") if sess else None) or (os.path.basename(repo_path) if repo_path else project_param)
-        else:
-            repo_path = find_repo_root(target_cwd) or target_cwd
+    target_cwd = cwd or os.getcwd()
+    sess = None
+    repo_path = None
+    if project_param:
+        sess = find_project_session(project_param, file_path=session_file)
+        repo_path = resolve_repo_path(project_param, session_file=session_file, cwd=target_cwd)
+        if not sess and repo_path:
             sess = get_last_session(repo_path, file_path=session_file)
-            pname = (sess.get("project_name") if sess else None) or os.path.basename(repo_path)
+        if not sess and not repo_path:
+            return _rpc_error(req_id, -32602, f"Project '{project_param}' not found")
+        pname = (sess.get("project_name") if sess else None) or (os.path.basename(repo_path) if repo_path else project_param)
+    else:
+        repo_path = find_repo_root(target_cwd) or target_cwd
+        sess = get_last_session(repo_path, file_path=session_file)
+        pname = (sess.get("project_name") if sess else None) or os.path.basename(repo_path)
 
-        candidate_action = sess.get("next_action") if sess else None
-        if candidate_action and candidate_action.strip() and "None specified" not in candidate_action:
-            action_text = candidate_action.strip()
-            source = "session"
-        else:
-            target_roadmap = roadmap_file or find_roadmap_file(cwd=repo_path if repo_path else target_cwd)
-            tasks, _ = get_open_tasks(target_roadmap) if target_roadmap else ([], [])
-            if project_param or (sess and sess.get("project_name")):
-                p_filter = (project_param or sess.get("project_name")).lower()
-                matched = [t for t in tasks if (t.get("project") and t["project"].lower() == p_filter) or f"({p_filter})" in t["text"].lower()]
-                if matched:
-                    tasks = matched
-            in_prog = [t for t in tasks if t["state"] == "in_progress"]
-            todo = [t for t in tasks if t["state"] == "todo"]
-            top_task = in_prog[0] if in_prog else (todo[0] if todo else None)
-            if top_task:
-                action_text = f"[{top_task['id']}] {top_task['display_text']}"
-                source = "roadmap"
-            else:
-                action_text = "No next action or pending tasks recorded."
-                source = "none"
-
-        data = {
-            "project": pname,
-            "next_action": action_text,
-            "source": source,
-        }
-        return _rpc_result(req_id, data)
-
-    # 8. get_resume_handoff
-    elif tool_name == "get_resume_handoff":
-        project_param = tool_args.get("project")
-        if project_param is not None and not isinstance(project_param, str):
-            return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
-        fmt = tool_args.get("format", "markdown")
-        if not isinstance(fmt, str) or fmt.strip().lower() not in ("markdown", "json"):
-            return _rpc_error(req_id, -32602, f"Invalid format: '{fmt}'. Allowed: markdown, json")
-        fmt = fmt.strip().lower()
-
-        ctx = get_resume_context(project=project_param, cwd=cwd, file_path=session_file)
-        if not ctx:
-            if project_param:
-                return _rpc_error(req_id, -32602, f"Project '{project_param}' not found in recorded sessions")
-            else:
-                return _rpc_result(req_id, "No recorded sessions found. Run 'dc goal <objective>' inside a repository first.", is_error=True)
-
-        if fmt == "markdown":
-            return _rpc_result(req_id, ctx["markdown"])
-        else:
-            data = {k: v for k, v in ctx.items() if k != "markdown"}
-            return _rpc_result(req_id, data)
-
-    # Legacy: get_active_context
-    elif tool_name == "get_active_context":
-        data = get_active_context_data(cwd=cwd, session_file=session_file, roadmap_file=roadmap_file)
-        return _rpc_result(req_id, data)
-
-    # Legacy: list_tasks
-    elif tool_name == "list_tasks":
-        target_roadmap = roadmap_file or find_roadmap_file(cwd=cwd)
+    candidate_action = sess.get("next_action") if sess else None
+    if candidate_action and candidate_action.strip() and "None specified" not in candidate_action:
+        action_text = candidate_action.strip()
+        source = "session"
+    else:
+        target_roadmap = roadmap_file or find_roadmap_file(cwd=repo_path if repo_path else target_cwd)
         tasks, _ = get_open_tasks(target_roadmap) if target_roadmap else ([], [])
-        project = tool_args.get("project") if isinstance(tool_args, dict) else None
-        if project:
-            proj_lower = str(project).strip().lower()
-            tasks = [
-                t for t in tasks
-                if (t.get("project") and t["project"].lower() == proj_lower)
-                or f"({proj_lower})" in t["text"].lower()
-                or f"[{proj_lower}]" in t["text"].lower()
-                or t["text"].lower().startswith(f"{proj_lower}:")
-                or f"#{proj_lower}" in t["text"].lower()
-            ]
-        formatted = [
-            {
-                "id": t["id"],
-                "task_num": t.get("task_num"),
-                "state": t["state"],
-                "state_label": t["state_label"],
-                "text": t["display_text"],
-                "project": t.get("project"),
-            }
-            for t in tasks
-        ]
-        return _rpc_result(req_id, formatted)
+        if project_param or (sess and sess.get("project_name")):
+            p_filter = (project_param or sess.get("project_name")).lower()
+            matched = [t for t in tasks if (t.get("project") and t["project"].lower() == p_filter) or f"({p_filter})" in t["text"].lower()]
+            if matched:
+                tasks = matched
+        in_prog = [t for t in tasks if t["state"] == "in_progress"]
+        todo = [t for t in tasks if t["state"] == "todo"]
+        top_task = in_prog[0] if in_prog else (todo[0] if todo else None)
+        if top_task:
+            action_text = f"[{top_task['id']}] {top_task['display_text']}"
+            source = "roadmap"
+        else:
+            action_text = "No next action or pending tasks recorded."
+            source = "none"
 
-    # Legacy: set_goal
-    elif tool_name == "set_goal":
-        if not isinstance(tool_args, dict) or "goal" not in tool_args or not str(tool_args["goal"]).strip():
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": "Error: Missing required parameter 'goal'"}],
-                    "isError": True,
-                },
-            }
-        goal = str(tool_args["goal"]).strip()
-        target_cwd = cwd or os.getcwd()
-        repo_root = find_repo_root(target_cwd) or os.path.abspath(target_cwd)
-        session = set_active_goal(repo_root, goal, file_path=session_file)
-        pname = session.get("project_name", os.path.basename(repo_root))
+    data = {
+        "project": pname,
+        "next_action": action_text,
+        "source": source,
+    }
+    return _rpc_result(req_id, data)
+
+
+def _mcp_tool_get_resume_handoff(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    project_param = tool_args.get("project")
+    if project_param is not None and not isinstance(project_param, str):
+        return _rpc_error(req_id, -32602, "Invalid params: 'project' must be a string")
+    fmt = tool_args.get("format", "markdown")
+    if not isinstance(fmt, str) or fmt.strip().lower() not in ("markdown", "json"):
+        return _rpc_error(req_id, -32602, f"Invalid format: '{fmt}'. Allowed: markdown, json")
+    fmt = fmt.strip().lower()
+
+    ctx = get_resume_context(project=project_param, cwd=cwd, file_path=session_file)
+    if not ctx:
+        if project_param:
+            return _rpc_error(req_id, -32602, f"Project '{project_param}' not found in recorded sessions")
+        else:
+            return _rpc_result(req_id, "No recorded sessions found. Run 'dc goal <objective>' inside a repository first.", is_error=True)
+
+    if fmt == "markdown":
+        return _rpc_result(req_id, ctx["markdown"])
+    else:
+        data = {k: v for k, v in ctx.items() if k != "markdown"}
+        return _rpc_result(req_id, data)
+
+
+def _mcp_tool_get_active_context(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    data = get_active_context_data(cwd=cwd, session_file=session_file, roadmap_file=roadmap_file)
+    return _rpc_result(req_id, data)
+
+
+def _mcp_tool_list_tasks(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    target_roadmap = roadmap_file or find_roadmap_file(cwd=cwd)
+    tasks, _ = get_open_tasks(target_roadmap) if target_roadmap else ([], [])
+    project = tool_args.get("project") if isinstance(tool_args, dict) else None
+    if project:
+        proj_lower = str(project).strip().lower()
+        tasks = [
+            t for t in tasks
+            if (t.get("project") and t["project"].lower() == proj_lower)
+            or f"({proj_lower})" in t["text"].lower()
+            or f"[{proj_lower}]" in t["text"].lower()
+            or t["text"].lower().startswith(f"{proj_lower}:")
+            or f"#{proj_lower}" in t["text"].lower()
+        ]
+    formatted = [
+        {
+            "id": t["id"],
+            "task_num": t.get("task_num"),
+            "state": t["state"],
+            "state_label": t["state_label"],
+            "text": t["display_text"],
+            "project": t.get("project"),
+        }
+        for t in tasks
+    ]
+    return _rpc_result(req_id, formatted)
+
+
+def _mcp_tool_set_goal(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    if not isinstance(tool_args, dict) or "goal" not in tool_args or not str(tool_args["goal"]).strip():
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "content": [{"type": "text", "text": f"Active goal updated for {pname}: {goal}"}],
+                "content": [{"type": "text", "text": "Error: Missing required parameter 'goal'"}],
+                "isError": True,
+            },
+        }
+    goal = str(tool_args["goal"]).strip()
+    target_cwd = cwd or os.getcwd()
+    repo_root = find_repo_root(target_cwd) or os.path.abspath(target_cwd)
+    session = set_active_goal(repo_root, goal, file_path=session_file)
+    pname = session.get("project_name", os.path.basename(repo_root))
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{"type": "text", "text": f"Active goal updated for {pname}: {goal}"}],
+            "isError": False,
+        },
+    }
+
+
+def _mcp_tool_update_task(req_id, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    if not isinstance(tool_args, dict) or "id" not in tool_args or "action" not in tool_args:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": "Error: Both 'id' and 'action' parameters are required"}],
+                "isError": True,
+            },
+        }
+    task_id = str(tool_args["id"]).strip()
+    action = str(tool_args["action"]).strip().lower()
+    if action not in ("start", "done", "block", "rm"):
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": f"Error: Invalid action '{action}'. Allowed: start, done, block, rm"}],
+                "isError": True,
+            },
+        }
+    action_map = {
+        "start": ("in_progress", False),
+        "done": ("completed", False),
+        "block": ("blocked", False),
+        "rm": (None, True),
+    }
+    new_state, remove = action_map[action]
+    success = _change_task_state(task_id=task_id, new_state=new_state, remove=remove, file_path=roadmap_file, quiet=True)
+    if success:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": f"Task [{task_id}] successfully updated with action '{action}'."}],
                 "isError": False,
             },
         }
-
-    # Legacy: update_task
-    elif tool_name == "update_task":
-        if not isinstance(tool_args, dict) or "id" not in tool_args or "action" not in tool_args:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": "Error: Both 'id' and 'action' parameters are required"}],
-                    "isError": True,
-                },
-            }
-        task_id = str(tool_args["id"]).strip()
-        action = str(tool_args["action"]).strip().lower()
-        if action not in ("start", "done", "block", "rm"):
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": f"Error: Invalid action '{action}'. Allowed: start, done, block, rm"}],
-                    "isError": True,
-                },
-            }
-        action_map = {
-            "start": ("in_progress", False),
-            "done": ("completed", False),
-            "block": ("blocked", False),
-            "rm": (None, True),
-        }
-        new_state, remove = action_map[action]
-        success = _change_task_state(task_id=task_id, new_state=new_state, remove=remove, file_path=roadmap_file, quiet=True)
-        if success:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": f"Task [{task_id}] successfully updated with action '{action}'."}],
-                    "isError": False,
-                },
-            }
-        else:
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": f"Error: Task [{task_id}] not found or could not be modified."}],
-                    "isError": True,
-                },
-            }
-
     else:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": f"Error: Task [{task_id}] not found or could not be modified."}],
+                "isError": True,
+            },
+        }
+
+
+
+
+MCP_TOOL_HANDLERS = {
+    "get_project_context": _mcp_tool_get_project_context,
+    "get_current_goal": _mcp_tool_get_current_goal,
+    "update_session": _mcp_tool_update_session,
+    "get_open_tasks": _mcp_tool_get_open_tasks,
+    "get_recent_changes": _mcp_tool_get_recent_changes,
+    "mark_task_status": _mcp_tool_mark_task_status,
+    "get_next_action": _mcp_tool_get_next_action,
+    "get_resume_handoff": _mcp_tool_get_resume_handoff,
+    "get_active_context": _mcp_tool_get_active_context,
+    "list_tasks": _mcp_tool_list_tasks,
+    "set_goal": _mcp_tool_set_goal,
+    "update_task": _mcp_tool_update_task,
+}
+
+def handle_mcp_tool_call(req_id, tool_name, tool_args, session_file=None, roadmap_file=None, cwd=None):
+    """Dispatch MCP tools/call requests via table-driven handler lookup."""
+    if not isinstance(tool_args, dict):
+        return _rpc_error(req_id, -32602, "Invalid params: arguments must be an object")
+    handler = MCP_TOOL_HANDLERS.get(tool_name)
+    if not handler:
         return _rpc_error(req_id, -32601, f"Unknown tool: {tool_name}")
+    return handler(req_id, tool_args, session_file=session_file, roadmap_file=roadmap_file, cwd=cwd)
 
 
 def handle_mcp_message(req, session_file=None, roadmap_file=None, cwd=None):

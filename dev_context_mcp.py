@@ -340,7 +340,10 @@ def handle_mcp_message(req, session_file=None, roadmap_file=None, cwd=None, tool
         if not isinstance(tool_args, dict):
             return _rpc_error(req_id, -32602, "Invalid params: 'arguments' must be an object")
         dispatch = tool_dispatcher or _get_tool_dispatcher()
-        return dispatch(req_id, tool_name, tool_args, session_file=session_file, roadmap_file=roadmap_file, cwd=cwd)
+        try:
+            return dispatch(req_id, tool_name, tool_args, session_file=session_file, roadmap_file=roadmap_file, cwd=cwd)
+        except Exception as e:
+            return _rpc_error(req_id, -32603, str(e))
 
     else:
         return {

@@ -129,7 +129,9 @@ class TestGitTimeoutAndSubprocessErrors(unittest.TestCase):
         """git command hangs and raises TimeoutExpired in get_git_info."""
         with patch("subprocess.check_output", side_effect=subprocess.TimeoutExpired(cmd=["git", "status"], timeout=5)):
             info = get_git_info(self.repo_path, timeout=5)
-            self.assertIsNone(info, "Timeout in get_git_info must be caught and return None")
+            self.assertIsNotNone(info, "Timeout in get_git_info must return a timed_out placeholder dict")
+            self.assertTrue(info.get("timed_out"))
+            self.assertEqual(info.get("rel_time"), "timed out")
 
     def test_scan_repositories_resilience_to_hanging_repo(self):
         """scan_repositories handles one hanging repo without failing others."""
@@ -150,10 +152,11 @@ class TestGitTimeoutAndSubprocessErrors(unittest.TestCase):
         with patch("subprocess.check_output", side_effect=selective_timeout):
             results = scan_repositories(self.temp_dir)
 
-        found_names = [name for name, _ in results]
-        self.assertIn("r1", found_names)
-        self.assertIn("r3", found_names)
-        self.assertNotIn("r2", found_names)
+        by_name = dict(results)
+        self.assertIn("r1", by_name)
+        self.assertIn("r3", by_name)
+        self.assertIn("r2", by_name)
+        self.assertTrue(by_name["r2"].get("timed_out"))
 
     def test_subprocess_called_process_error(self):
         """git command exits with return code 128 (e.g. fatal git error)."""

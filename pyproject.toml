@@ -31,3 +31,4 @@ dev-context-mcp = "dev_context_mcp:main"
 
 [tool.setuptools]
 py-modules = ["dev_context", "dev_context_mcp"]
+script-files = ["bin/dev-context"]

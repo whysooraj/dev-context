@@ -10,6 +10,13 @@ from pathlib import Path
 _bin_path = Path(__file__).resolve().parent / "bin" / "dev-context"
 if not _bin_path.is_file():
     _bin_path = Path(__file__).resolve().parent / "dev-context"
+if not _bin_path.is_file():
+    _bin_path = Path(sys.executable).resolve().parent / "dev-context"
+if not _bin_path.is_file():
+    import shutil
+    _which = shutil.which("dev-context")
+    if _which:
+        _bin_path = Path(_which)
 _loader = SourceFileLoader("dev_context_bin", str(_bin_path))
 _spec = importlib.util.spec_from_loader("dev_context_bin", _loader)
 _mod = importlib.util.module_from_spec(_spec)

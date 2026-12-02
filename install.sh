@@ -131,7 +131,9 @@ INSTALL_DIR="${custom_dir:-$INSTALL_DIR}"
 mkdir -p "${INSTALL_DIR}"
 
 # Download or copy binary
-RAW_URL="https://raw.githubusercontent.com/whysooraj/dev-context/main/bin/dev-context"
+DEV_CONTEXT_VERSION="${DEV_CONTEXT_VERSION:-v1.0.0}"
+BASE_RAW_URL="https://raw.githubusercontent.com/whysooraj/dev-context/${DEV_CONTEXT_VERSION}"
+RAW_URL="${BASE_RAW_URL}/bin/dev-context"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
 
 if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/bin/dev-context" ]; then
@@ -140,13 +142,13 @@ if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/bin/dev-context" ]; then
     [ -f "${SCRIPT_DIR}/dev_context_mcp.py" ] && cp "${SCRIPT_DIR}/dev_context_mcp.py" "${INSTALL_DIR}/dev_context_mcp.py"
     [ -f "${SCRIPT_DIR}/dev_context.py" ] && cp "${SCRIPT_DIR}/dev_context.py" "${INSTALL_DIR}/dev_context.py"
 else
-    echo -e "  Downloading latest binary from GitHub..."
+    echo -e "  Downloading dev-context (${DEV_CONTEXT_VERSION}) from GitHub..."
     curl -fsSL "${RAW_URL}" -o "${INSTALL_DIR}/dev-context"
-    curl -fsSL "https://raw.githubusercontent.com/whysooraj/dev-context/main/dev_context_mcp.py" -o "${INSTALL_DIR}/dev_context_mcp.py" 2>/dev/null || true
-    curl -fsSL "https://raw.githubusercontent.com/whysooraj/dev-context/main/dev_context.py" -o "${INSTALL_DIR}/dev_context.py" 2>/dev/null || true
+    curl -fsSL "${BASE_RAW_URL}/dev_context_mcp.py" -o "${INSTALL_DIR}/dev_context_mcp.py"
+    curl -fsSL "${BASE_RAW_URL}/dev_context.py" -o "${INSTALL_DIR}/dev_context.py"
 fi
 chmod +x "${INSTALL_DIR}/dev-context"
-chmod +x "${INSTALL_DIR}/dev_context_mcp.py" 2>/dev/null || true
+chmod +x "${INSTALL_DIR}/dev_context_mcp.py"
 ln -sf "${INSTALL_DIR}/dev-context" "${INSTALL_DIR}/dc"
 echo -e "  ${GREEN}✓${RESET} Installed: ${BOLD}${INSTALL_DIR}/dev-context${RESET} (alias: ${BOLD}dc${RESET})\n"
 
@@ -222,6 +224,7 @@ EOF
         BASH_FILE="${HOME}/.bashrc"
         # Remove old block if present
         if grep -q "# >>> dev-context wrappers >>>" "${BASH_FILE}" 2>/dev/null; then
+            cp "${BASH_FILE}" "${BASH_FILE}.bak-dev-context"
             sed -i '/# >>> dev-context wrappers >>>/,/# <<< dev-context wrappers <<</d' "${BASH_FILE}"
         fi
         {
@@ -245,6 +248,7 @@ EOF
     if [[ " ${SELECTED_SHELLS[*]} " =~ " zsh " ]]; then
         ZSH_FILE="${HOME}/.zshrc"
         if grep -q "# >>> dev-context wrappers >>>" "${ZSH_FILE}" 2>/dev/null; then
+            cp "${ZSH_FILE}" "${ZSH_FILE}.bak-dev-context"
             sed -i '/# >>> dev-context wrappers >>>/,/# <<< dev-context wrappers <<</d' "${ZSH_FILE}"
         fi
         {
