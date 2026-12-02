@@ -71,13 +71,15 @@ def is_git_repo(path):
 def find_repo_root(path=None):
     """
     Find top-level Git repository root containing path by walking up directory tree.
+    Guards against treating $HOME/.git as a project repository.
     """
     if path is None:
         path = os.getcwd()
     path = os.path.realpath(os.path.abspath(path))
+    home_dir = os.path.realpath(os.path.expanduser("~"))
     cur = path
     while True:
-        if is_git_repo(cur):
+        if cur != home_dir and is_git_repo(cur):
             return cur
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -163,12 +165,17 @@ def get_git_info(path, timeout=5):
         except Exception:
             status_lines = []
 
+        untracked_count = sum(1 for line in status_lines if line.startswith("??"))
+        modified_count = len(status_lines) - untracked_count
+
         return {
             "branch": branch,
             "timestamp": int(ts) if ts.isdigit() else 0,
             "rel_time": cr,
             "subject": subj,
             "dirty_count": len(status_lines),
+            "modified_count": modified_count,
+            "untracked_count": untracked_count,
             "dirty_lines": status_lines[:4],
             "path": path,
         }
@@ -179,6 +186,8 @@ def get_git_info(path, timeout=5):
             "rel_time": "timed out",
             "subject": "",
             "dirty_count": 0,
+            "modified_count": 0,
+            "untracked_count": 0,
             "dirty_lines": [],
             "path": path,
             "timed_out": True,
@@ -186,10 +195,83 @@ def get_git_info(path, timeout=5):
     except Exception:
         return None
 
-def scan_repositories(base_dir, max_depth=3, max_workers=None, per_repo_timeout=5, total_timeout=None):
+def format_dirty_counts(info):
+    """Format modified and untracked counts (e.g. '2M 1?', '3M', '2?')."""
+    m = info.get("modified_count", 0)
+    u = info.get("untracked_count", 0)
+    if m == 0 and u == 0:
+        total = info.get("dirty_count", 0)
+        if total > 0:
+            lbl = "file" if total == 1 else "files"
+            return f"{total} {lbl}"
+        return "0"
+    parts = []
+    if m > 0:
+        parts.append(f"{m}M")
+    if u > 0:
+        parts.append(f"{u}?")
+    return " ".join(parts)
+
+def _get_git_dir(path):
+    """Resolve the .git directory for a repo or worktree."""
+    git_entry = os.path.join(path, ".git")
+    if os.path.isdir(git_entry):
+        return git_entry
+    if os.path.isfile(git_entry):
+        try:
+            with open(git_entry, "r", encoding="utf-8", errors="ignore") as f:
+                first_line = f.readline().strip()
+            if first_line.startswith("gitdir:"):
+                gitdir = first_line.split(":", 1)[1].strip()
+                if not os.path.isabs(gitdir):
+                    gitdir = os.path.normpath(os.path.join(path, gitdir))
+                return gitdir
+        except Exception:
+            pass
+    return None
+
+def _get_repo_cache_key(path):
+    """Build a cache key from .git/index and .git/HEAD mtimes."""
+    git_dir = _get_git_dir(path)
+    if not git_dir:
+        return None
+    try:
+        index_path = os.path.join(git_dir, "index")
+        head_path = os.path.join(git_dir, "HEAD")
+        idx_mtime = os.stat(index_path).st_mtime_ns if os.path.exists(index_path) else 0
+        head_mtime = os.stat(head_path).st_mtime_ns if os.path.exists(head_path) else 0
+        return f"{idx_mtime}:{head_mtime}"
+    except Exception:
+        return None
+
+def _get_repo_cache_path():
+    return os.path.expanduser("~/.cache/dev-context/repo_cache.json")
+
+def _load_repo_cache():
+    cache_path = _get_repo_cache_path()
+    try:
+        if os.path.isfile(cache_path):
+            with open(cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {}
+
+def _save_repo_cache(cache):
+    cache_path = _get_repo_cache_path()
+    try:
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
+
+def scan_repositories(base_dir, max_depth=3, max_workers=None, per_repo_timeout=5, total_timeout=None, use_cache=True):
     """
     Discover all repositories under base_dir up to max_depth and inspect them in parallel.
-    Uses concurrent.futures.ThreadPoolExecutor with timeout safeguards.
+    Uses concurrent.futures.ThreadPoolExecutor with timeout safeguards and caches clean/unchanged repos.
     """
     repo_paths = find_git_repos(base_dir, max_depth=max_depth)
     if not repo_paths:
@@ -202,38 +284,72 @@ def scan_repositories(base_dir, max_depth=3, max_workers=None, per_repo_timeout=
         cpu = os.cpu_count() or 4
         max_workers = min(32, max(4, cpu * 2))
 
+    cache = _load_repo_cache() if use_cache else {}
+    cache_keys = {}
     repo_data = {}
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-    future_to_path = {
-        executor.submit(get_git_info, path, per_repo_timeout): path
-        for path in repo_paths
-    }
-    try:
+    paths_to_scan = []
+
+    for path in repo_paths:
+        key = _get_repo_cache_key(path) if use_cache else None
+        cache_keys[path] = key
+        entry = cache.get(path) if (use_cache and key) else None
+        if (
+            entry
+            and entry.get("key") == key
+            and isinstance(entry.get("info"), dict)
+            and entry["info"].get("dirty_count", 0) == 0
+        ):
+            info = dict(entry["info"])
+            rel_name = os.path.relpath(path, base_dir)
+            info["name"] = rel_name
+            repo_data[path] = (rel_name, info)
+        else:
+            paths_to_scan.append(path)
+
+    cache_updated = False
+    if paths_to_scan:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+        future_to_path = {
+            executor.submit(get_git_info, path, per_repo_timeout): path
+            for path in paths_to_scan
+        }
         try:
-            for future in concurrent.futures.as_completed(future_to_path, timeout=total_timeout):
-                path = future_to_path[future]
-                try:
-                    info = future.result()
-                    if info:
-                        rel_name = os.path.relpath(path, base_dir)
-                        info["name"] = rel_name
-                        repo_data[path] = (rel_name, info)
-                except Exception:
-                    pass
-        except concurrent.futures.TimeoutError:
-            executor.shutdown(wait=False, cancel_futures=True)
-            for future, path in future_to_path.items():
-                if path not in repo_data and future.done() and not future.cancelled():
+            try:
+                for future in concurrent.futures.as_completed(future_to_path, timeout=total_timeout):
+                    path = future_to_path[future]
                     try:
-                        info = future.result(timeout=0)
+                        info = future.result()
                         if info:
                             rel_name = os.path.relpath(path, base_dir)
                             info["name"] = rel_name
                             repo_data[path] = (rel_name, info)
+                            if use_cache and not info.get("timed_out"):
+                                fresh_key = _get_repo_cache_key(path)
+                                if fresh_key:
+                                    cache[path] = {"key": fresh_key, "info": info}
+                                    cache_updated = True
                     except Exception:
                         pass
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+            except concurrent.futures.TimeoutError:
+                executor.shutdown(wait=False, cancel_futures=True)
+                for future, path in future_to_path.items():
+                    if path not in repo_data and future.done() and not future.cancelled():
+                        try:
+                            info = future.result(timeout=0)
+                            if info:
+                                rel_name = os.path.relpath(path, base_dir)
+                                info["name"] = rel_name
+                                repo_data[path] = (rel_name, info)
+                                if use_cache and cache_keys.get(path) and not info.get("timed_out"):
+                                    cache[path] = {"key": cache_keys[path], "info": info}
+                                    cache_updated = True
+                        except Exception:
+                            pass
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    if use_cache and cache_updated:
+        _save_repo_cache(cache)
 
     results = list(repo_data.values())
     results.sort(key=lambda x: x[1]["timestamp"], reverse=True)
@@ -404,7 +520,7 @@ def atomic_write_text(target_path, content):
             except Exception:
                 pass
 
-def find_roadmap_file(local_only=False, create_if_missing=False, cwd=None):
+def find_roadmap_file(local_only=False, global_only=False, create_if_missing=False, cwd=None):
     env_roadmap = os.getenv("DEV_CONTEXT_ROADMAP_FILE")
     if env_roadmap and os.path.isfile(env_roadmap):
         return env_roadmap
@@ -419,12 +535,18 @@ def find_roadmap_file(local_only=False, create_if_missing=False, cwd=None):
             atomic_write_text(p, "# Project Roadmap\n\n## Active Sprint\n\n## Ideas Backlog\n")
         return p if os.path.isfile(p) else None
 
-    candidates = [
-        os.path.join(target_cwd, "ROADMAP.md") if in_git else None,
-        os.path.join(target_cwd, "TODO.md") if in_git else None,
-        os.path.join(projects_base, "ROADMAP.md"),
-        os.path.expanduser("~/.roadmap.md"),
-    ]
+    if global_only:
+        candidates = [
+            os.path.join(projects_base, "ROADMAP.md"),
+            os.path.expanduser("~/.roadmap.md"),
+        ]
+    else:
+        candidates = [
+            os.path.join(target_cwd, "ROADMAP.md") if in_git else None,
+            os.path.join(target_cwd, "TODO.md") if in_git else None,
+            os.path.join(projects_base, "ROADMAP.md"),
+            os.path.expanduser("~/.roadmap.md"),
+        ]
     found = next((p for p in candidates if p and os.path.isfile(p)), None)
     if not found and create_if_missing:
         os.makedirs(projects_base, exist_ok=True)
@@ -522,8 +644,8 @@ def find_task(tasks, ref):
 
     return None
 
-def cmd_add(text, section="## Active Sprint", local=False, project=None, file_path=None, quiet=False):
-    target_file = file_path or find_roadmap_file(local_only=local, create_if_missing=True)
+def cmd_add(text, section="## Active Sprint", local=False, global_only=False, project=None, file_path=None, quiet=False):
+    target_file = file_path or find_roadmap_file(local_only=local, global_only=global_only, create_if_missing=True)
     if not target_file:
         if not quiet:
             print(f"{RED}Could not locate or create roadmap file.{RESET}")
@@ -680,11 +802,14 @@ def cmd_done(task_id=None, remove=False, local=False, file_path=None, quiet=Fals
 def cmd_rm(task_id=None, local=False, file_path=None, quiet=False):
     return cmd_done(task_id=task_id, remove=True, local=local, file_path=file_path, quiet=quiet)
 
-def cmd_list(local=False, project=None, file_path=None):
+def cmd_list(local=False, project=None, file_path=None, as_json=False):
     prog = os.path.basename(sys.argv[0])
     target_file = file_path or find_roadmap_file(local_only=local)
     if not target_file or not os.path.isfile(target_file):
-        print(f"{RED}No roadmap file found.{RESET}")
+        if as_json:
+            print(json.dumps({"roadmap_file": None, "tasks": []}, indent=2))
+        else:
+            print(f"{RED}No roadmap file found.{RESET}")
         return []
 
     tasks, lines = get_open_tasks(target_file)
@@ -701,6 +826,9 @@ def cmd_list(local=False, project=None, file_path=None):
             if (t.get("project") and t["project"].lower() == proj_lower)
             or tag_re.search(t["text"])
         ]
+        if as_json:
+            print(json.dumps({"roadmap_file": target_file, "project": project, "tasks": tasks}, indent=2, default=str))
+            return tasks
         print(f"\n{BOLD}📋 Open Tasks ({os.path.basename(target_file)}) [project: {project}]:{RESET}")
         if not tasks:
             print(f"   {DIM}No open tasks found for project '{project}'.{RESET}\n")
@@ -709,6 +837,10 @@ def cmd_list(local=False, project=None, file_path=None):
             badge = format_state_badge(t["state"])
             print(f"   [{t['task_num']}] [{t['id']}] {badge} {t['display_text']}")
         print(f"{DIM}Done: {prog} done <id> | Start: {prog} start <id> | Block: {prog} block <id> | Delete: {prog} rm <id>{RESET}\n")
+        return tasks
+
+    if as_json:
+        print(json.dumps({"roadmap_file": target_file, "tasks": tasks}, indent=2, default=str))
         return tasks
 
     print(f"\n{BOLD}📋 Open Tasks ({os.path.basename(target_file)}):{RESET}")
@@ -955,6 +1087,58 @@ def format_rel_time(ts):
         return f"{months} month{'s' if months != 1 else ''} ago"
     years = days // 365
     return f"{years} year{'s' if years != 1 else ''} ago"
+
+
+def get_stale_days():
+    """Return stale session threshold in days from DEV_CONTEXT_STALE_DAYS (default 7)."""
+    try:
+        val = float(os.getenv("DEV_CONTEXT_STALE_DAYS", "7"))
+        return max(0.0, val)
+    except (ValueError, TypeError):
+        return 7.0
+
+
+def is_session_stale(session, stale_days=None, now=None):
+    """Return True if session's last_active_timestamp is older than stale_days."""
+    if not session:
+        return False
+    ts = session.get("last_active_timestamp")
+    if not ts:
+        return False
+    if stale_days is None:
+        stale_days = get_stale_days()
+    if now is None:
+        now = time.time()
+    return (now - float(ts)) > (stale_days * 86400.0)
+
+
+def cmd_prune(file_path=None, days=None):
+    """Remove stale sessions older than DEV_CONTEXT_STALE_DAYS (or --days)."""
+    stale_days = get_stale_days() if days is None else max(0.0, float(days))
+    data = load_sessions(file_path=file_path)
+    removed = 0
+
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        stale_keys = [k for k, s in projects.items() if is_session_stale(s, stale_days=stale_days)]
+        for k in stale_keys:
+            del projects[k]
+            removed += 1
+        if data.get("last_project") in stale_keys:
+            data["last_project"] = next(iter(projects), None)
+
+    sessions = data.get("sessions")
+    if isinstance(sessions, list):
+        kept = [s for s in sessions if not is_session_stale(s, stale_days=stale_days)]
+        removed += len(sessions) - len(kept)
+        data["sessions"] = kept
+
+    if removed > 0:
+        save_sessions(data, file_path=file_path)
+        print(f"Pruned {removed} stale session(s) (older than {stale_days:g} days).")
+    else:
+        print("No stale sessions to prune.")
+    return removed
 
 
 def update_session(
@@ -1533,7 +1717,7 @@ def cmd_inspect(repo_query, as_json=False, projects_dir=None, session_file=None)
     print()
 
 
-def cmd_goal(text=None, next_action=None, blockers=None, last_step=None, status=None, file_path=None):
+def cmd_goal(text=None, next_action=None, blockers=None, last_step=None, status=None, file_path=None, as_json=False):
     """CLI handler for dc goal."""
     cwd = os.getcwd()
     repo_root = find_repo_root(cwd) or os.path.abspath(cwd)
@@ -1541,6 +1725,9 @@ def cmd_goal(text=None, next_action=None, blockers=None, last_step=None, status=
     # If called with no updates at all
     if text is None and next_action is None and blockers is None and last_step is None and status is None:
         session = get_last_session(repo_root, file_path=file_path)
+        if as_json:
+            print(json.dumps(session or {}, indent=2, default=str))
+            return session
         if session and (session.get("objective") or session.get("goal")):
             obj = session.get("objective") or session.get("goal")
             print(f"🎯 {BOLD}Active goal for {session['project_name']}:{RESET} {obj}")
@@ -1556,7 +1743,7 @@ def cmd_goal(text=None, next_action=None, blockers=None, last_step=None, status=
             prog = os.path.basename(sys.argv[0])
             print(f"{CYAN}No active goal set for {os.path.basename(repo_root)}.{RESET}")
             print(f"{DIM}Set one with: {prog} goal \"<objective>\"{RESET}")
-        return
+        return session
 
     session = update_session(
         repo_root,
@@ -1568,6 +1755,9 @@ def cmd_goal(text=None, next_action=None, blockers=None, last_step=None, status=
         blockers=blockers,
         file_path=file_path
     )
+    if as_json:
+        print(json.dumps(session or {}, indent=2, default=str))
+        return session
     obj = session.get("objective") or text or "(no objective set)"
     print(f"{GREEN}✓ Active goal set for {session['project_name']}:{RESET} {obj}")
     if session.get("last_step"):
@@ -1576,6 +1766,7 @@ def cmd_goal(text=None, next_action=None, blockers=None, last_step=None, status=
         print(f"   {BOLD}Next Action:{RESET} {session['next_action']}")
     if session.get("blockers"):
         print(f"   {BOLD}Blockers:{RESET} {', '.join(session['blockers'])}")
+    return session
 
 
 def cmd_session(file_path=None):
@@ -1625,6 +1816,80 @@ def cmd_session(file_path=None):
 # Native Agent Injection & MCP Server Engine
 # ---------------------------------------------------------------------------
 
+COMMIT_TASK_ID_REGEX = re.compile(r'\[([0-9a-fA-F]{4,8})\]')
+
+def get_recent_commit_task_links(repo_path, limit=20, timeout=3):
+    """Scan recent git commits for [<4-hex-id>] tags and return {task_id: {hash, subject}}."""
+    if not repo_path or not is_git_repo(repo_path):
+        return {}
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", repo_path, "log", f"-n{limit}", "--format=%h|%s"],
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        ).decode("utf-8", "ignore").strip()
+    except Exception:
+        return {}
+    links = {}
+    for line in out.splitlines():
+        if "|" not in line:
+            continue
+        commit_hash, subject = line.split("|", 1)
+        for match in COMMIT_TASK_ID_REGEX.finditer(subject):
+            tid = match.group(1).lower()
+            if tid not in links:
+                links[tid] = {"hash": commit_hash.strip(), "subject": subject.strip()}
+    return links
+
+def get_merged_open_tasks(cwd=None, local_only=False, roadmap_file=None):
+    """Discover local and global roadmaps, merge open tasks, and label each with source ('local' or 'global')."""
+    target_cwd = cwd or os.getcwd()
+    if roadmap_file:
+        tasks, _ = get_open_tasks(roadmap_file)
+        repo_root = find_repo_root(target_cwd)
+        src = "local"
+        if repo_root:
+            try:
+                common = os.path.realpath(os.path.commonpath([os.path.realpath(roadmap_file), os.path.realpath(repo_root)]))
+                src = "local" if common == os.path.realpath(repo_root) else "global"
+            except ValueError:
+                src = "global"
+        for t in tasks:
+            t["source"] = src
+        return tasks, roadmap_file
+
+    local_roadmap = find_roadmap_file(local_only=True, cwd=target_cwd)
+    if local_only:
+        tasks, _ = get_open_tasks(local_roadmap) if local_roadmap else ([], [])
+        for t in tasks:
+            t["source"] = "local"
+        return tasks, local_roadmap
+
+    global_roadmap = find_roadmap_file(global_only=True, cwd=target_cwd)
+    merged = []
+    seen_ids = set()
+
+    if local_roadmap and os.path.isfile(local_roadmap):
+        local_tasks, _ = get_open_tasks(local_roadmap)
+        for t in local_tasks:
+            t["source"] = "local"
+            merged.append(t)
+            seen_ids.add(t["id"])
+
+    if global_roadmap and os.path.isfile(global_roadmap):
+        same_file = local_roadmap and os.path.realpath(local_roadmap) == os.path.realpath(global_roadmap)
+        if not same_file:
+            global_tasks, _ = get_open_tasks(global_roadmap)
+            for t in global_tasks:
+                if t["id"] not in seen_ids:
+                    t["source"] = "global"
+                    merged.append(t)
+                    seen_ids.add(t["id"])
+
+    resolved = local_roadmap or global_roadmap
+    return merged, resolved
+
+
 def get_active_context_data(cwd=None, local_only=False, projects_dir=None, session_file=None, roadmap_file=None):
     """
     Gather complete active context dictionary:
@@ -1670,18 +1935,23 @@ def get_active_context_data(cwd=None, local_only=False, projects_dir=None, sessi
         session = get_last_session(None, file_path=session_file)
         session_goal = session.get("goal", "") if session else ""
 
-    resolved_roadmap = roadmap_file or find_roadmap_file(local_only=local_only, cwd=cwd)
-    tasks, _ = get_open_tasks(resolved_roadmap) if resolved_roadmap else ([], [])
+    tasks, resolved_roadmap = get_merged_open_tasks(cwd=cwd, local_only=local_only, roadmap_file=roadmap_file)
+    commit_links = get_recent_commit_task_links(repo_root) if in_git else {}
     priority_tasks = []
     for t in tasks:
-        priority_tasks.append({
+        task_entry = {
             "id": t["id"],
             "task_num": t.get("task_num"),
             "state": t["state"],
             "state_label": t["state_label"],
             "text": t["display_text"],
             "project": t.get("project"),
-        })
+            "source": t.get("source", "global"),
+        }
+        link = commit_links.get(t["id"].lower())
+        if link:
+            task_entry["linked_commit"] = link
+        priority_tasks.append(task_entry)
 
     projects_base = projects_dir or os.getenv("DEV_CONTEXT_DIR", os.path.expanduser("~/Projects"))
     all_repos = scan_repositories(projects_base)
@@ -1712,6 +1982,7 @@ def get_active_context_data(cwd=None, local_only=False, projects_dir=None, sessi
         },
         "branch": branch,
         "session_goal": session_goal,
+        "stale": is_session_stale(session),
         "footprint": {
             "summary": footprint_str,
             "files": recent_files,
@@ -2558,7 +2829,81 @@ def cmd_setup_agent(agent, is_global=False, rules_only=False):
         return False
 
 
-def print_dashboard(projects_dir_override=None, max_depth=3, max_workers=None, session_file=None):
+def cmd_ui(local=False, cwd=None, file_path=None):
+    """Interactive curses TUI for viewing and updating FOCUS QUEUE tasks."""
+    if not sys.stdout.isatty() or not sys.stdin.isatty():
+        print("Error: 'dc ui' requires an interactive TTY terminal.", file=sys.stderr)
+        return 1
+
+    import curses
+
+    target_cwd = cwd or os.getcwd()
+
+    def _run_ui(stdscr):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        selected = 0
+        while True:
+            if file_path:
+                tasks, _ = get_open_tasks(file_path)
+                for t in tasks:
+                    t["source"] = "local" if local else "global"
+            else:
+                tasks, _ = get_merged_open_tasks(cwd=target_cwd, local_only=local)
+
+            if tasks:
+                selected = max(0, min(selected, len(tasks) - 1))
+            else:
+                selected = 0
+
+            stdscr.clear()
+            max_y, max_x = stdscr.getmaxyx()
+            header = "DEV CONTEXT - FOCUS QUEUE (s: start | d: done | j/k: move | q: quit)"
+            stdscr.addnstr(0, 0, header, max(1, max_x - 1), curses.A_BOLD)
+
+            if not tasks:
+                stdscr.addnstr(2, 2, "(No open tasks)", max(1, max_x - 3))
+            else:
+                for idx, t in enumerate(tasks):
+                    row = idx + 2
+                    if row >= max_y - 1:
+                        break
+                    src = t.get("source", "global")
+                    line = f"[{t['id']}] [{t['state_label']}] [{src}] {t['display_text']}"
+                    attr = curses.A_REVERSE if idx == selected else curses.A_NORMAL
+                    prefix = "> " if idx == selected else "  "
+                    stdscr.addnstr(row, 0, prefix + line, max(1, max_x - 1), attr)
+
+            stdscr.refresh()
+            ch = stdscr.getch()
+            if ch in (ord("q"), ord("Q"), 27):
+                break
+            elif ch in (curses.KEY_DOWN, ord("j")) and tasks:
+                selected = min(len(tasks) - 1, selected + 1)
+            elif ch in (curses.KEY_UP, ord("k")) and tasks:
+                selected = max(0, selected - 1)
+            elif ch in (ord("s"), ord("S")) and tasks:
+                t = tasks[selected]
+                is_local = local or (t.get("source") == "local")
+                cmd_start(task_id=t["id"], local=is_local, file_path=file_path, quiet=True)
+            elif ch in (ord("d"), ord("D")) and tasks:
+                t = tasks[selected]
+                is_local = local or (t.get("source") == "local")
+                cmd_done(task_id=t["id"], local=is_local, file_path=file_path, quiet=True)
+
+    curses.wrapper(_run_ui)
+    return 0
+
+
+def print_dashboard(projects_dir_override=None, max_depth=3, max_workers=None, session_file=None, ignore_untracked=False, as_json=False):
+    if as_json:
+        ctx = get_active_context_data(projects_dir=projects_dir_override, session_file=session_file)
+        print(json.dumps(ctx, indent=2, default=str))
+        return ctx
+    if not ignore_untracked:
+        ignore_untracked = os.getenv("DEV_CONTEXT_IGNORE_UNTRACKED", "").lower() in ("1", "true", "yes")
     cwd = os.getcwd()
     repo_root = find_repo_root(cwd)
     in_git = repo_root is not None
@@ -2579,10 +2924,11 @@ def print_dashboard(projects_dir_override=None, max_depth=3, max_workers=None, s
         footprint = prev_session.get("footprint") or "clean"
         next_action = prev_session.get("next_action") or 'None set. Run: dc goal --next "..."'
 
+        stale_tag = f" {YELLOW}[STALE]{RESET}" if is_session_stale(prev_session) else ""
         print(f"{BOLD}SESSION{RESET}")
         print(f"  {BOLD}Project:{RESET} {CYAN}{project}{RESET} ({branch})")
         print(f"  {BOLD}Goal:{RESET} {goal}")
-        print(f"  {BOLD}Last activity:{RESET} {rel_time}")
+        print(f"  {BOLD}Last activity:{RESET} {rel_time}{stale_tag}")
         print(f"  {BOLD}Changes:{RESET} {footprint}")
         print(f"  {BOLD}Next:{RESET} {next_action}\n")
     else:
@@ -2593,14 +2939,16 @@ def print_dashboard(projects_dir_override=None, max_depth=3, max_workers=None, s
     projects_base = projects_dir_override or os.getenv("DEV_CONTEXT_DIR", os.path.expanduser("~/Projects"))
     all_repos = scan_repositories(projects_base, max_depth=max_depth, max_workers=max_workers)
 
-    dirty_repos = [r for r in all_repos if r[1].get("dirty_count", 0) > 0]
+    if ignore_untracked:
+        dirty_repos = [r for r in all_repos if r[1].get("modified_count", r[1].get("dirty_count", 0)) > 0]
+    else:
+        dirty_repos = [r for r in all_repos if r[1].get("dirty_count", 0) > 0]
     print(f"{BOLD}WORKSPACE{RESET}")
     if dirty_repos:
         for name, info in dirty_repos[:6]:
-            count = info["dirty_count"]
             rel_t = info["rel_time"]
-            files_lbl = "file" if count == 1 else "files"
-            print(f"  {CYAN}{name:<14}{RESET} {YELLOW}DIRTY · {count} {files_lbl} · {rel_t}{RESET}")
+            dirty_str = format_dirty_counts(info)
+            print(f"  {CYAN}{name:<14}{RESET} {YELLOW}DIRTY · {dirty_str} · {rel_t}{RESET}")
         if len(dirty_repos) > 6:
             print(f"  {DIM}... and {len(dirty_repos) - 6} more dirty repos{RESET}")
     else:
@@ -2608,15 +2956,18 @@ def print_dashboard(projects_dir_override=None, max_depth=3, max_workers=None, s
     print()
 
     # FOCUS QUEUE
-    roadmap_file = find_roadmap_file(cwd=cwd)
+    tasks, roadmap_file = get_merged_open_tasks(cwd=cwd)
     print(f"{BOLD}FOCUS QUEUE{RESET}")
     if roadmap_file:
-        tasks, _ = get_open_tasks(roadmap_file)
+        commit_links = get_recent_commit_task_links(repo_root) if in_git else {}
         if tasks:
             for t in tasks[:6]:
                 badge = format_state_badge(t["state"])
                 proj_tag = f"({t['project']})" if t.get("project") else ""
-                print(f"  [{t['id']}] {badge}  {CYAN}{proj_tag}{RESET}")
+                src_tag = f" {DIM}[{t.get('source', 'global')}]{RESET}"
+                link = commit_links.get(t["id"].lower())
+                commit_tag = f" {GREEN}✓ {link['hash']}{RESET}" if link else ""
+                print(f"  [{t['id']}] {badge}  {CYAN}{proj_tag}{RESET}{src_tag}{commit_tag}")
                 print(f"         {t['display_text']}")
             if len(tasks) > 6:
                 print(f"  {DIM}... and {len(tasks) - 6} more tasks (run 'dev-context list'){RESET}")
@@ -2639,6 +2990,8 @@ def main():
         description="Instant pre-flight context dashboard & task manager for terminal coding agents."
     )
     parser.add_argument("--version", "-v", action="version", version="dev-context 1.0.0")
+    parser.add_argument("--ignore-untracked", action="store_true", help="Ignore untracked-only repositories in dashboard")
+    parser.add_argument("--json", action="store_true", help="Output dashboard context as JSON")
     subparsers = parser.add_subparsers(dest="command", help="Action to perform")
 
     # add
@@ -2646,6 +2999,7 @@ def main():
     p_add.add_argument("text", nargs="+", help="Task description")
     p_add.add_argument("-b", "--backlog", action="store_true", help="Add to Ideas Backlog instead of Sprint")
     p_add.add_argument("-l", "--local", action="store_true", help="Save to current repository ROADMAP.md")
+    p_add.add_argument("-g", "--global", dest="global_only", action="store_true", help="Save to global ROADMAP.md")
     p_add.add_argument("-p", "--project", default=None, help="Tag task with project name")
 
     # idea
@@ -2678,6 +3032,7 @@ def main():
     p_list = subparsers.add_parser("list", help="List all open tasks with IDs")
     p_list.add_argument("-l", "--local", action="store_true", help="List local repo tasks")
     p_list.add_argument("-p", "--project", default=None, help="Filter open tasks for a specific project")
+    p_list.add_argument("--json", action="store_true", help="Output tasks as JSON")
 
     # goal
     p_goal = subparsers.add_parser("goal", help="Record or update the active goal for current project")
@@ -2686,6 +3041,7 @@ def main():
     p_goal.add_argument("--blocker", "-b", dest="blockers", action="append", default=None, help="Known blocker")
     p_goal.add_argument("--last-step", "-l", dest="last_step", default=None, help="Last completed step")
     p_goal.add_argument("--status", "-s", dest="status", choices=["in_progress", "blocked", "completed"], default=None, help="Session status")
+    p_goal.add_argument("--json", action="store_true", help="Output goal session as JSON")
 
     # session
     p_session = subparsers.add_parser("session", help="Display last session details")
@@ -2709,6 +3065,14 @@ def main():
     # mcp
     p_mcp = subparsers.add_parser("mcp", help="Run local Model Context Protocol (MCP) server over stdio")
 
+    # ui
+    p_ui = subparsers.add_parser("ui", help="Interactive TUI for FOCUS QUEUE tasks")
+    p_ui.add_argument("-l", "--local", action="store_true", help="Scope tasks to current repository")
+
+    # prune
+    p_prune = subparsers.add_parser("prune", help="Remove stale sessions older than DEV_CONTEXT_STALE_DAYS")
+    p_prune.add_argument("--days", type=float, default=None, help="Override stale threshold in days")
+
     # setup-agent
     p_setup = subparsers.add_parser("setup-agent", help="Configure AI coding agent integrations")
     p_setup.add_argument("agent", choices=["claude", "cursor"], help="Target agent to configure (claude or cursor)")
@@ -2724,7 +3088,7 @@ def main():
 
     if args.command == "add":
         section = "## Ideas Backlog" if args.backlog else "## Active Sprint"
-        cmd_add(" ".join(args.text), section=section, local=args.local, project=args.project)
+        cmd_add(" ".join(args.text), section=section, local=args.local, global_only=args.global_only, project=args.project)
     elif args.command == "idea":
         cmd_add(" ".join(args.text), section="## Ideas Backlog", local=args.local, project=args.project)
     elif args.command == "done":
@@ -2736,7 +3100,7 @@ def main():
     elif args.command == "rm":
         cmd_done(task_id=args.id, remove=True, local=args.local)
     elif args.command == "list":
-        cmd_list(local=args.local, project=args.project)
+        cmd_list(local=args.local, project=args.project, as_json=args.json)
     elif args.command == "goal":
         goal_text = " ".join(args.text).strip() if args.text else None
         cmd_goal(
@@ -2744,7 +3108,8 @@ def main():
             next_action=args.next_action,
             blockers=args.blockers,
             last_step=args.last_step,
-            status=args.status
+            status=args.status,
+            as_json=args.json,
         )
     elif args.command == "session":
         cmd_session()
@@ -2756,13 +3121,21 @@ def main():
         cmd_export(agent=args.agent, as_json=args.json, local=args.local)
     elif args.command == "mcp":
         run_mcp_server()
+    elif args.command == "ui":
+        rc = cmd_ui(local=args.local)
+        if rc:
+            sys.exit(rc)
+    elif args.command == "prune":
+        cmd_prune(days=args.days)
     elif args.command == "setup-agent":
         cmd_setup_agent(args.agent, is_global=args.is_global, rules_only=args.rules_only)
     else:
         print_dashboard(
             projects_dir_override=args.dir,
             max_depth=args.depth,
-            max_workers=args.workers
+            max_workers=args.workers,
+            ignore_untracked=args.ignore_untracked,
+            as_json=args.json,
         )
 
 if __name__ == "__main__":
